@@ -245,20 +245,52 @@ def fetch_image_bytes(file_id: str) -> bytes:
 
 
 def find_main_image_meta(q: dict, images_meta: list):
-    hints = {"6": ["67", "_6"], "7": ["67", "_7"], "8": ["_8", "89"], "9": ["_9", "89"], "10": ["_10"], "11": ["_11"], "12": ["_12"]}.get(q["grade"], [f"_{q['grade']}"])
-    prefixes = set()
-    if q["stt"].isdigit():
-        n = int(q["stt"])
-        prefixes.update([f"STT{n:03d}", f"STT_{n:03d}", f"STT{q['grade']}{n:03d}"])
+    grade = q["grade"]
+    stt = q["stt"].strip()
+    hints = {
+        "6": ["67", "_6", "khoi_6"],
+        "7": ["67", "_7", "khoi_7"],
+        "8": ["_8", "89", "khoi_8"],
+        "9": ["_9", "89", "khoi_9"],
+        "10": ["_10", "khoi_10"],
+        "11": ["_11", "khoi_11"],
+        "12": ["_12", "khoi_12"],
+    }.get(grade, [f"_{grade}"])
+
+    tokens = set()
+    if stt:
+        tokens.add(f"L{grade}_{stt}")
+        tokens.add(f"STT{stt}")
+        tokens.add(f"STT_{stt}")
+        if stt.isdigit():
+            n = int(stt)
+            tokens.update([
+                f"STT{n:03d}",
+                f"STT_{n:03d}",
+                f"STT{grade}{n:03d}",
+                f"L{grade}_{n:03d}",
+            ])
+
     candidates = []
     for f in images_meta:
-        if "copy" in f["name"].lower() or "crop" in f["name"].lower():
-            continue
-        in_grade = any(h.upper() in f["path"].upper() for h in hints)
-        if any(f["name"].upper().startswith(px + "_") or f["name"].upper().startswith(px + ".") for px in prefixes):
-            candidates.append((in_grade, f))
-    candidates.sort(key=lambda x: (not x[0], x[1]["name"]))
-    return candidates[0][1] if candidates else None
+        name_u = f["name"].upper()
+        path_u = f["path"].upper()
+        is_aux = ("COPY" in name_u) or ("CROP" in name_u)
+        in_grade = any(h.upper() in path_u for h in hints)
+        matched = any(
+            name_u.startswith(t + "_")
+            or name_u.startswith(t + ".")
+            or f"_{t}_" in name_u
+            or f"_{t}." in name_u
+            for t in (x.upper() for x in tokens)
+        )
+        if matched:
+            candidates.append((is_aux, not in_grade, f["name"], f))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    return candidates[0][3]
 
 
 st.title("📐 Hệ thống Ôn tập Vật Lí – KHTN (Lớp 6 – Lớp 12)")
@@ -274,6 +306,9 @@ images_folder_id = get_secret("IMAGES_FOLDER_ID")
 sgk_folder_id = get_secret("SGK_FOLDER_ID")
 
 QUESTIONS, ALL_IMAGES, SGK_PAGES = load_drive_bundle(sheet_id, images_folder_id, sgk_folder_id)
+
+with top_l:
+    st.caption(f"Đã tải: {len(QUESTIONS)} câu hỏi • {len(ALL_IMAGES)} ảnh • {len(SGK_PAGES)} trang SGK")
 
 if not QUESTIONS:
     st.warning("Chưa đọc được câu hỏi từ Drive. Kiểm tra `SHEET_ID`, `gcp_service_account` trong Secrets và quyền Viewer của email `streamlit-reader@vatli-518213.iam.gserviceaccount.com`.")
@@ -392,7 +427,13 @@ with st.expander("🤖 Hỏi AI về câu hỏi & ảnh hiện tại", expanded=
                     sgk_text = SGK_PAGES[best_idx]["text"][:1200]
             try:
                 client = genai.Client(api_key=key)
-                contents = [f"Đề: {q['question']}\nSGK: {sgk_text}\nHỏi: {prompt}"]
+                contents = [
+                    f"Đề: {q['question']}\n"
+                    f"Gợi ý: {q['knowledge_hint']}\n"
+                    f"Giải thích: {q['explanation'] or q['short_answer']}\n"
+                    f"SGK: {sgk_text or 'Không có đoạn trích khớp.'}\n"
+                    f"Hỏi: {prompt}"
+                ]
                 if img_meta:
                     img_b = fetch_image_bytes(img_meta["id"])
                     if img_b:
@@ -401,8 +442,14 @@ with st.expander("🤖 Hỏi AI về câu hỏi & ảnh hiện tại", expanded=
                     model="gemini-3.5-flash-lite",
                     contents=contents,
                     config=types.GenerateContentConfig(
-                        system_instruction=f"Chỉ trả lời dựa trên tài liệu. Nếu không có: '{OOS_PHRASE}'",
-                        temperature=0.15,
+                        system_instruction=(
+                            "Bạn là trợ giảng Vật lí/KHTN phổ thông (lớp 6-12). "
+                            "Ưu tiên dùng thông tin từ đề, gợi ý, giải thích, trích đoạn SGK và ảnh đính kèm. "
+                            "Nếu trích đoạn SGK trống nhưng câu hỏi thuộc kiến thức Vật lí/KHTN phổ thông cơ bản "
+                            "(ví dụ dụng cụ đo, định luật, khái niệm), vẫn giải thích ngắn gọn, dễ hiểu. "
+                            f"Chỉ trả lời '{OOS_PHRASE}' khi người dùng hỏi số liệu, trang sách hoặc nội dung nằm ngoài Vật lí/KHTN."
+                        ),
+                        temperature=0.2,
                     ),
                 )
                 reply = (resp.text or "").strip()
