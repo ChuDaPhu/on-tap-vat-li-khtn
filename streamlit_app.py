@@ -398,7 +398,7 @@ with st.expander("🤖 Hỏi AI về câu hỏi & ảnh hiện tại", expanded=
                     if img_b:
                         contents.append(Image.open(io.BytesIO(img_b)))
                 resp = client.models.generate_content(
-                    model="gemini-2.5-flash-lite",
+                    model="gemini-3.5-flash-lite",
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=f"Chỉ trả lời dựa trên tài liệu. Nếu không có: '{OOS_PHRASE}'",
