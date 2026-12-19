@@ -29,6 +29,7 @@ st.set_page_config(
 OOS_PHRASE = "Không có thông tin này trong tài liệu SGK và sheet hiện có."
 QUIZ_TYPES = ("Trắc nghiệm (A/B/C/D)", "Đúng / Sai")
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
+SGK_MIN_SCORE = 0.08
 
 
 def get_secret(name: str, default: str = "") -> str:
@@ -136,9 +137,15 @@ def normalize_grade(val) -> str:
 
 
 def detect_sgk_grade(path_str: str, filename: str) -> str:
-    combined = f"{path_str} {filename}".lower()
-    m = re.search(r"(?:^|[\s_\-/])(12|11|10|9|8|7|6)(?:[\s_\-.]|$)", combined)
-    return m.group(1) if m else "Chưa rõ"
+    low = f"{path_str} {filename}".lower()
+    for g in ("12", "11", "10", "9", "8", "7", "6"):
+        if re.search(rf"(?:^|[\s_\-/]|lop|khoi|li_|khtn_){g}(?:$|[\s_\-/.])", low):
+            return g
+    if "67" in low:
+        return "6_7"
+    if "89" in low:
+        return "8_9"
+    return "Chưa rõ"
 
 
 def detect_subject(text: str, fallback_source: str = "") -> str:
@@ -158,14 +165,14 @@ def detect_sgk_section(text: str) -> str:
 
 def format_source_label(q: dict, best_sgk: dict = None) -> str:
     grade = (best_sgk or {}).get("grade")
-    if not grade or grade == "Chưa rõ":
+    if not grade or grade in ("Chưa rõ", "6_7", "8_9"):
         grade = q.get("grade") or "Chưa rõ"
     if best_sgk and best_sgk.get("page"):
         subject = detect_subject(f"{best_sgk.get('book', '')} {best_sgk.get('section', '')}", q.get("source", ""))
-        return f"Khối {grade} | Môn: {subject} | Trang: {best_sgk['page']}"
+        return f"Khối {grade} | Môn: {subject} | {best_sgk['book']} | Trang PDF: {best_sgk['page']}"
     excel_page = q.get("page") or "Chưa rõ"
     excel_subj = detect_subject(q.get("topic", ""), q.get("source", ""))
-    return f"Khối {grade} | Môn: {excel_subj} | Trang: {excel_page} (Excel)"
+    return f"Khối {grade} | Môn: {excel_subj} | Trang: {excel_page} (Sheet)"
 
 
 def get_col_safe(row, candidates):
@@ -449,8 +456,8 @@ class PhysicsRAGRetriever:
         self.corpus = [
             " | ".join(filter(None, [
                 f"Lớp {q['grade']}", q["topic"], q["question"], q["open_question"],
-                q["image_caption"], q["crop_info"], q["knowledge_hint"],
-                q["explanation"], q["short_answer"],
+                " ".join(q["options"]), q["answer_full"], q["image_caption"],
+                q["crop_info"], q["knowledge_hint"], q["explanation"], q["short_answer"],
             ])).lower()
             for q in items
         ]
@@ -505,17 +512,20 @@ class SGKPageRetriever:
             return []
         scores = cosine_similarity(self.vectorizer.transform([q_clean]), self.tfidf_matrix).flatten()
         g_target = normalize_grade(grade_filter) if grade_filter != "Tất cả" else None
-        results = []
+
+        exact_hits, fallback_hits = [], []
         for idx in np.argsort(scores)[::-1]:
             p = self.pages[idx]
-            if g_target and p["grade"] != g_target and p["grade"] != "Chưa rõ":
+            sc = float(scores[idx])
+            if sc <= 0.01:
                 continue
-            if scores[idx] <= 0.01:
-                continue
-            results.append((p, float(scores[idx])))
-            if len(results) >= top_k:
-                break
-        return results
+            pg = str(p["grade"])
+            if not g_target or pg == g_target or (g_target in pg):
+                exact_hits.append((p, sc))
+            elif pg == "Chưa rõ":
+                fallback_hits.append((p, sc))
+
+        return exact_hits[:top_k] if exact_hits else fallback_hits[:top_k]
 
 
 def call_gemini_with_fallback(client, contents, system_instruction):
@@ -593,6 +603,7 @@ filtered = [
 st.session_state.setdefault("q_idx", 0)
 st.session_state.setdefault("chat_history", [])
 st.session_state.setdefault("last_sgk_png", b"")
+st.session_state.setdefault("last_sgk_caption", "")
 
 o1, o2, o3 = st.columns([1, 1, 2])
 random_q = o1.checkbox("🎲 Câu hỏi ngẫu nhiên")
@@ -605,6 +616,13 @@ if not filtered:
 
 st.session_state.q_idx = max(0, min(st.session_state.q_idx, len(filtered) - 1))
 q = filtered[st.session_state.q_idx]
+
+# Reset ảnh trang SGK cũ khi đổi sang câu hỏi khác
+if st.session_state.get("last_q_uid") != q["uid"]:
+    st.session_state["last_q_uid"] = q["uid"]
+    st.session_state["last_sgk_png"] = b""
+    st.session_state["last_sgk_caption"] = ""
+
 img_meta = find_main_image_meta(q, ALL_IMAGES)
 
 left, right = st.columns([5, 6])
@@ -680,6 +698,8 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
 
     if st.session_state.last_sgk_png:
         with st.expander("📄 Nguồn trích dẫn (Trang SGK)", expanded=False):
+            if st.session_state.last_sgk_caption:
+                st.caption(st.session_state.last_sgk_caption)
             st.image(st.session_state.last_sgk_png, use_container_width=True)
 
     c_in, c_clr = st.columns([6, 1])
@@ -687,52 +707,66 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
     if c_clr.button("🗑️ Xóa chat"):
         st.session_state.chat_history = []
         st.session_state.last_sgk_png = b""
+        st.session_state.last_sgk_caption = ""
         st.rerun()
 
     if prompt:
         key = get_secret("GEMINI_API_KEY")
         sgk_png = b""
+        sgk_caption = ""
         if not key:
             reply = "⚠️ **Server chưa được cấu hình Gemini API Key.**"
         else:
-            search_q = f"{q['question']} {q['open_question']} {q['topic']} {q['image_caption']} {prompt}"
+            opts_text = "\n".join(q.get("options") or []) or "Đúng / Sai"
+            search_q = f"{q['question']} {q['open_question']} {q['topic']} {opts_text} {q['image_caption']} {prompt}"
             top_docs = RAG_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=3, pinned_uid=q["uid"])
             top_sgk = SGK_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=2)
 
-            best_sgk = top_sgk[0][0] if top_sgk else None
-            if best_sgk:
+            best_sgk, best_sgk_score = (top_sgk[0][0], top_sgk[0][1]) if top_sgk else (None, 0.0)
+            if best_sgk and best_sgk_score >= SGK_MIN_SCORE:
                 sgk_png = render_sgk_page_png(best_sgk["id"], best_sgk["page"])
+                sgk_caption = f"{best_sgk['book']} • Trang PDF: {best_sgk['page']} • Độ khớp: {best_sgk_score:.2f}"
+            else:
+                best_sgk = None
 
             sgk_source_label = format_source_label(q, best_sgk)
 
             evidence_blocks = [
                 f"**[Sheet #{r} | Mã: `{d['uid']}` | Lớp {d['grade']} | Độ khớp: `{s:.2f}`]**\n"
                 f"- Chủ đề: {d['topic']}\n- Câu hỏi gốc: {d['question']}\n"
+                f"- Phương án: {' ; '.join(d['options']) if d['options'] else 'Đúng / Sai'}\n"
+                f"- Đáp án đúng: {d['answer_full'] or d['short_answer']}\n"
                 f"- Tri thức SGK: {d['knowledge_hint'] or 'Không có'}\n"
-                f"- Giải thích chuẩn: {d['short_answer']}\n- Nguồn: {d['source']} ({d['page']})"
+                f"- Giải thích chuẩn: {d['explanation'] or d['short_answer']}\n"
+                f"- Nguồn: {d['source']} ({d['page']})"
                 for r, (d, s) in enumerate(top_docs, 1)
             ]
             sgk_blocks = [
                 f"**[SGK #{r} | Khối {p['grade']} | Sách: `{p['book']}` | Trang PDF: {p['page']} | Độ khớp: `{s:.2f}`]**\n"
                 f"- Mục / Bài: {p['section']}\n- Nội dung:\n{p['text'][:1200]}"
                 for r, (p, s) in enumerate(top_sgk, 1)
+                if s >= SGK_MIN_SCORE
             ]
             context_str = "\n\n".join(evidence_blocks + sgk_blocks) or "Không có bằng chứng bổ sung."
 
             try:
                 client = genai.Client(api_key=key)
                 system_instruction = (
-                    "Bạn là Gia sư AI Vật Lí & KHTN.\n"
-                    "TUYỆT ĐỐI chỉ trả lời dựa trên hình ảnh đính kèm, dữ liệu sheet và các trang SGK được cung cấp bên dưới.\n"
-                    "Cấm bịa đặt, cấm dùng kiến thức ngoài tài liệu.\n"
-                    f"Nếu thông tin không có trong tài liệu, hãy trả lời đúng câu: '{OOS_PHRASE}'\n"
-                    "Cuối câu trả lời BẮT BUỘC ghi rõ nguồn theo đúng mẫu:\n"
-                    "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | Trang: <số trang>."
+                    "Bạn là Gia sư AI Vật Lí & KHTN (lớp 6-12). "
+                    "Hãy giải thích câu trắc nghiệm, từng phương án A/B/C/D hoặc Đúng/Sai dựa trên dữ liệu câu hỏi, "
+                    "đáp án, giải thích trong sheet và đoạn SGK đính kèm (nếu có). "
+                    "Không bịa đặt số liệu hoặc số trang sách nếu không có trong ngữ cảnh. "
+                    f"Chỉ trả lời '{OOS_PHRASE}' khi câu hỏi hoàn toàn nằm ngoài Vật lí/KHTN và không liên quan đến đề hiện tại. "
+                    "Cuối câu trả lời ghi rõ nguồn theo mẫu:\n"
+                    "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | <Trang/Sheet>."
                 )
                 prompt_text = (
-                    f"### CÂU HỎI & HÌNH ẢNH HIỆN TẠI:\n"
+                    f"### CÂU HỎI & PHƯƠNG ÁN HIỆN TẠI:\n"
                     f"- Mã: `{q['uid']}` (Lớp {q['grade']} - {q['topic']})\n"
-                    f"- Đề: {q['question']}\n- Gợi ý: {q['knowledge_hint']}\n"
+                    f"- Đề: {q['question']}\n"
+                    f"- Các phương án:\n{opts_text}\n"
+                    f"- Đáp án chuẩn: {q['answer_full'] or q['short_answer']}\n"
+                    f"- Gợi ý: {q['knowledge_hint']}\n"
                     f"- Giải thích chuẩn: {q['explanation'] or q['short_answer']}\n\n"
                     f"### BẰNG CHỨNG TỪ SHEET & TRANG PDF SGK:\n{context_str}\n\n"
                     f"### CÂU HỎI CỦA HỌC SINH:\n{prompt}"
@@ -752,6 +786,7 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                 reply = f"❌ **Lỗi gọi Gemini API:** {e}"
 
         st.session_state.last_sgk_png = sgk_png
+        st.session_state.last_sgk_caption = sgk_caption
         st.session_state.chat_history.append(("user", prompt))
         st.session_state.chat_history.append(("assistant", reply))
         st.rerun()
