@@ -1,8 +1,9 @@
 import io
 import os
 import re
+import time
 import random
-import fitz
+import fitz  # PyMuPDF
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -12,15 +13,19 @@ from sklearn.metrics.pairwise import cosine_similarity
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
+from googleapiclient.errors import HttpError
 from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="Ôn tập Vật Lí – KHTN (Lớp 6 – Lớp 12)",
+    page_title="Ôn tập Vật Lí – KHTN (Lớp 6 – Lớp 12) cùng Ram Ram",
     page_icon="📐",
     layout="wide",
 )
 
+# ==============================================================================
+# 1. CẤU HÌNH & XÁC THỰC GOOGLE DRIVE
+# ==============================================================================
 OOS_PHRASE = "Không có thông tin này trong tài liệu SGK và sheet hiện có."
 QUIZ_TYPES = ("Trắc nghiệm (A/B/C/D)", "Đúng / Sai")
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
@@ -35,6 +40,12 @@ def get_secret(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def extract_folder_id(val: str) -> str:
+    s = str(val or "").strip()
+    m = re.search(r"/folders/([a-zA-Z0-9_-]+)", s)
+    return m.group(1) if m else s
+
+
 @st.cache_resource
 def get_drive_service():
     if "gcp_service_account" not in st.secrets:
@@ -42,6 +53,18 @@ def get_drive_service():
     info = dict(st.secrets["gcp_service_account"])
     creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
     return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+def safe_execute(request, max_retries=4):
+    for attempt in range(max_retries):
+        try:
+            return request.execute()
+        except HttpError as e:
+            status = getattr(e.resp, "status", None)
+            if status in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                time.sleep((2 ** attempt) + random.uniform(0.2, 0.8))
+            else:
+                raise
 
 
 def download_drive_file_bytes(service, file_id: str, mime_type: str = "") -> bytes:
@@ -60,42 +83,89 @@ def download_drive_file_bytes(service, file_id: str, mime_type: str = "") -> byt
     return buf.getvalue()
 
 
-def list_drive_files_recursive(service, folder_id: str, prefix: str = ""):
-    if not folder_id:
-        return []
-    out = []
-    page_token = None
-    while True:
-        resp = service.files().list(
-            q=f"'{folder_id}' in parents and trashed = false",
-            fields="nextPageToken, files(id, name, mimeType)",
-            pageSize=500,
-            pageToken=page_token,
-        ).execute()
-        for f in resp.get("files", []):
-            rel = f"{prefix}/{f['name']}" if prefix else f["name"]
-            if f["mimeType"] == "application/vnd.google-apps.folder":
-                out.extend(list_drive_files_recursive(service, f["id"], rel))
-            else:
-                out.append({"id": f["id"], "name": f["name"], "path": rel, "mimeType": f["mimeType"]})
-        page_token = resp.get("nextPageToken")
-        if not page_token:
-            break
-    return out
+def scan_drive_tree(service, root_id: str):
+    """Quét cây thư mục gốc 1 lần: trả về (images, pdfs, warnings)."""
+    images, pdfs, warnings = [], [], []
+    if not root_id:
+        return images, pdfs, ["Chưa cấu hình ROOT_FOLDER_ID (hoặc IMAGES_FOLDER_ID) trong Secrets."]
+
+    queue = [(root_id, "ROOT")]
+    while queue:
+        curr_id, curr_path = queue.pop(0)
+        page_token = None
+        while True:
+            try:
+                res = safe_execute(
+                    service.files().list(
+                        q=f"'{curr_id}' in parents and trashed = false",
+                        fields="nextPageToken, files(id, name, mimeType)",
+                        pageSize=200,
+                        pageToken=page_token,
+                        supportsAllDrives=True,
+                        includeItemsFromAllDrives=True,
+                    )
+                )
+            except Exception as e:
+                warnings.append(f"Lỗi quét thư mục {curr_path}: {e}")
+                break
+
+            for item in res.get("files", []):
+                mtype = item.get("mimeType", "")
+                name = item.get("name", "")
+                if mtype == "application/vnd.google-apps.folder":
+                    queue.append((item["id"], f"{curr_path}/{name}"))
+                elif mtype.startswith("image/") or re.search(r"\.(png|jpg|jpeg|webp)$", name, re.I):
+                    images.append({"id": item["id"], "name": name, "path": curr_path, "mimeType": mtype})
+                elif mtype == "application/pdf" or name.lower().endswith(".pdf"):
+                    pdfs.append({"id": item["id"], "name": name, "path": curr_path, "mimeType": mtype})
+
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
+
+    return images, pdfs, warnings
 
 
+# ==============================================================================
+# 2. HELPER CHUẨN HÓA DỮ LIỆU & PHÂN LOẠI ĐỘ KHÓ (BÁM SÁT COLAB)
+# ==============================================================================
 def normalize_grade(val) -> str:
-    m = re.search(r"(6|7|8|9|10|11|12)", str(val).strip())
-    return m.group(1) if m else str(val).strip()
+    s = str(val).strip()
+    m = re.search(r"(6|7|8|9|10|11|12)", s)
+    return m.group(1) if m else s
 
 
-def normalize_tf(val: str) -> str:
-    s = str(val).strip().lower()
-    if s in ("đúng", "dung", "true", "đ", "d", "1"):
-        return "Đúng"
-    if s in ("sai", "false", "s", "0"):
-        return "Sai"
-    return str(val).strip()
+def detect_sgk_grade(path_str: str, filename: str) -> str:
+    combined = f"{path_str} {filename}".lower()
+    m = re.search(r"(?:^|[\s_\-/])(12|11|10|9|8|7|6)(?:[\s_\-.]|$)", combined)
+    return m.group(1) if m else "Chưa rõ"
+
+
+def detect_subject(text: str, fallback_source: str = "") -> str:
+    low = f"{text} {fallback_source}".lower()
+    if any(k in low for k in ("khtn", "khoa học tự nhiên", "hóa", "sinh")):
+        return "KHTN"
+    return "Vật lí"
+
+
+def detect_sgk_section(text: str) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if re.match(r"^(Bài|BÀI|Chủ đề|CHỦ ĐỀ|Phần|PHẦN|Mục|Chương|CHƯƠNG|I\.|II\.|III\.|IV\.|[1-9]\.)\s", s):
+            return s[:120]
+    return "Nội dung chung trên trang"
+
+
+def format_source_label(q: dict, best_sgk: dict = None) -> str:
+    grade = (best_sgk or {}).get("grade")
+    if not grade or grade == "Chưa rõ":
+        grade = q.get("grade") or "Chưa rõ"
+    if best_sgk and best_sgk.get("page"):
+        subject = detect_subject(f"{best_sgk.get('book', '')} {best_sgk.get('section', '')}", q.get("source", ""))
+        return f"Khối {grade} | Môn: {subject} | Trang: {best_sgk['page']}"
+    excel_page = q.get("page") or "Chưa rõ"
+    excel_subj = detect_subject(q.get("topic", ""), q.get("source", ""))
+    return f"Khối {grade} | Môn: {excel_subj} | Trang: {excel_page} (Excel)"
 
 
 def get_col_safe(row, candidates):
@@ -119,7 +189,8 @@ def parse_options(opt_text: str):
         if not p:
             continue
         body = re.sub(r"^[A-Fa-f][\.\)]\s*", "", p).strip()
-        cleaned.append(f"{letters[min(idx, 5)]}. {body}")
+        prefix = letters[idx] if idx < len(letters) else letters[-1]
+        cleaned.append(f"{prefix}. {body}")
     return cleaned
 
 
@@ -141,192 +212,373 @@ def parse_answer_letter(ans_text: str, options: list) -> str:
 def detect_question_type(options: list, ans_raw: str, q_text: str, open_q: str) -> str:
     if len(options) >= 2:
         return "Trắc nghiệm (A/B/C/D)"
-    if ans_raw.strip().lower() in ("đúng", "dung", "sai", "true", "false", "đ", "d", "s"):
+    ans_low = (ans_raw or "").strip().lower()
+    if ans_low in ("đúng", "dung", "sai", "true", "false", "đ", "d", "s"):
         return "Đúng / Sai"
-    if "đúng hay sai" in q_text.lower() or "đúng/sai" in q_text.lower():
+    if "đúng hay sai" in (q_text or "").lower() or "đúng/sai" in (q_text or "").lower():
         return "Đúng / Sai"
-    return "Trả lời ngắn / Tự luận" if open_q else "Trả lời ngắn / Tự luận"
+    return "Trả lời ngắn / Tự luận"
 
 
-def classify_difficulty(item: dict) -> str:
-    q_low = item["question"].lower()
-    exp_low = item["explanation"].lower()
-    hint_low = item["knowledge_hint"].lower()
+def classify_difficulty(row_dict: dict) -> str:
+    q_low = str(row_dict.get("question", "")).lower().strip()
+    exp_low = str(row_dict.get("explanation", "")).lower().strip()
+    hint_low = str(row_dict.get("knowledge_hint", "")).lower().strip()
+    need_k = str(row_dict.get("need_knowledge", "")).strip().lower()
+    has_extra = need_k in ("có", "co", "yes", "true", "1")
+    full_text = f"{q_low} {exp_low} {hint_low}"
     score = 0
-    if re.search(r"\b(tính|xác định|tìm|bao nhiêu|công suất|nhiệt lượng|chu kì|tần số|bước sóng)\b", q_low):
+
+    ask_calc = bool(re.search(
+        r"\b(tính|xác định|tìm|bao nhiêu|giá trị của|độ lớn của|cường độ|hiệu điện thế|công suất|nhiệt lượng|từ thông|suất điện động|nội năng|độ hụt khối|năng lượng liên kết|chu kì|tần số|bước sóng)\b",
+        q_low,
+    ))
+    has_units_or_formula = bool(re.search(
+        r"(\b\d+(?:[.,]\d+)?\s*(?:kg|g|mg|µg|m|cm|mm|km|s|phút|giờ|năm|pa|atm|mmhg|bar|°c|\bk\b|j|kj|mj|ev|mev|w|kw|mw|a|ma|v|kv|t|mt|wb|ω|hz|m/s|m/s²|n)\b|[=×*÷/]|công thức|áp dụng)",
+        f"{q_low} {exp_low}",
+    ))
+    if ask_calc and has_units_or_formula:
+        score += 2
+    elif ask_calc:
         score += 1
-    if re.search(r"(\b\d+(?:[.,]\d+)?\s*(?:kg|m|cm|s|j|w|a|v|hz|n)\b|[=×*÷/])", f"{q_low} {exp_low}"):
+
+    if re.search(r"\b(vì sao|tại sao|giải thích|chứng minh|so sánh|nhận định nào|phát biểu nào|đồ thị|bảng\s*\d|biến thiên|tỉ lệ thuận|tỉ lệ nghịch)\b", full_text):
         score += 1
-    if re.search(r"\b(vì sao|tại sao|giải thích|so sánh|đồ thị)\b", f"{q_low} {exp_low} {hint_low}"):
+    if has_extra:
         score += 1
-    if item["need_knowledge"].lower() in ("có", "co", "yes", "true", "1"):
-        score += 1
+
     return "Dễ" if score <= 1 else ("Vừa" if score == 2 else "Khó")
 
 
+# ==============================================================================
+# 3. NẠP GOOGLE SHEET + CHỈ MỤC ẢNH + CHỈ MỤC SGK
+# ==============================================================================
 @st.cache_data(ttl=3600, show_spinner="Đang tải dữ liệu từ Google Drive...")
-def load_drive_bundle(sheet_id: str, images_folder_id: str, sgk_folder_id: str):
+def load_drive_bundle(sheet_id: str, root_folder_id: str):
     service = get_drive_service()
     if service is None:
-        return [], [], []
+        return [], [], [], ["Chưa cấu hình [gcp_service_account] trong Secrets."]
 
+    warnings = []
     questions = []
-    if sheet_id:
-        meta = service.files().get(fileId=sheet_id, fields="mimeType").execute()
-        xlsx_bytes = download_drive_file_bytes(service, sheet_id, meta.get("mimeType", ""))
-        xl = pd.ExcelFile(io.BytesIO(xlsx_bytes))
-        valid_grades = {"6", "7", "8", "9", "10", "11", "12"}
-        for sheet_name in xl.sheet_names:
-            df = xl.parse(sheet_name)
-            df.columns = [str(c).strip() for c in df.columns]
-            if "Câu hỏi" not in df.columns:
-                continue
-            for _, row in df.iterrows():
-                q_text = get_col_safe(row, ["Câu hỏi"])
-                if not q_text:
-                    continue
-                grade = normalize_grade(get_col_safe(row, ["Lớp"]) or sheet_name)
-                if grade not in valid_grades:
-                    continue
-                ans_raw = get_col_safe(row, ["Đáp án đúng"])
-                options = parse_options(get_col_safe(row, ["Các phương án"]))
-                stt_num = re.sub(r"\.0$", "", get_col_safe(row, ["STT"]))
-                open_q = get_col_safe(row, ["Câu hỏi mở"])
-                exp_tmp = get_col_safe(row, ["Giải thích ngắn"])
-                short_ans = get_col_safe(row, ["Câu trả lời ngắn", "Câu trả lời chuẩn"]) or ans_raw
-                item = {
-                    "uid": f"L{grade}_{stt_num}_{len(questions)+1}",
-                    "stt": stt_num,
-                    "grade": grade,
-                    "topic": get_col_safe(row, ["Chủ đề"]) or "Chưa phân loại",
-                    "question": q_text,
-                    "options": options,
-                    "answer_letter": parse_answer_letter(ans_raw, options),
-                    "answer_full": ans_raw,
-                    "short_answer": short_ans,
-                    "explanation": exp_tmp,
-                    "need_knowledge": get_col_safe(row, ["Cần tri thức bổ sung?"]),
-                    "knowledge_hint": get_col_safe(row, ["Tri thức gợi ý"]),
-                    "question_type": detect_question_type(options, ans_raw, q_text, open_q),
-                }
-                item["difficulty"] = classify_difficulty(item)
-                questions.append(item)
 
-    images_meta = [
-        f for f in list_drive_files_recursive(service, images_folder_id)
-        if re.search(r"\.(png|jpg|jpeg|webp)$", f["name"], re.I)
-    ]
+    if sheet_id:
+        try:
+            meta = safe_execute(
+                service.files().get(fileId=sheet_id, fields="mimeType", supportsAllDrives=True)
+            )
+            xlsx_bytes = download_drive_file_bytes(service, sheet_id, meta.get("mimeType", ""))
+            xl = pd.ExcelFile(io.BytesIO(xlsx_bytes))
+            valid_grades = {"6", "7", "8", "9", "10", "11", "12"}
+
+            for sheet_name in xl.sheet_names:
+                df = xl.parse(sheet_name)
+                df.columns = [str(c).strip() for c in df.columns]
+                if "Câu hỏi" not in df.columns:
+                    continue
+                for _, row in df.iterrows():
+                    q_text = get_col_safe(row, ["Câu hỏi"])
+                    if not q_text:
+                        continue
+                    grade = normalize_grade(get_col_safe(row, ["Lớp"]) or sheet_name)
+                    if grade not in valid_grades:
+                        continue
+                    ans_raw = get_col_safe(row, ["Đáp án đúng"])
+                    options = parse_options(get_col_safe(row, ["Các phương án"]))
+                    stt_num = re.sub(r"\.0$", "", get_col_safe(row, ["STT"]))
+                    open_q = get_col_safe(row, ["Câu hỏi mở"])
+                    short_ans = get_col_safe(row, ["Câu trả lời ngắn", "Câu trả lời chuẩn"])
+                    exp_tmp = get_col_safe(row, ["Giải thích ngắn"])
+                    if not short_ans and ans_raw:
+                        clean_ans = re.sub(r"^[A-Fa-f][\.\)]\s*", "", ans_raw).strip()
+                        short_ans = f"{clean_ans}. {exp_tmp}".strip(" .")
+
+                    item = {
+                        "uid": f"L{grade}_{stt_num}_{len(questions)+1}",
+                        "stt": stt_num,
+                        "grade": grade,
+                        "topic": get_col_safe(row, ["Chủ đề"]) or "Chưa phân loại",
+                        "source": get_col_safe(row, ["Tên nguồn"]),
+                        "page": get_col_safe(row, ["Trang hoặc URL nguồn"]),
+                        "img_ref": get_col_safe(row, ["Thư mục ảnh trên Drive", "Ảnh chính trên Drive", "Link ảnh"]),
+                        "question": q_text,
+                        "open_question": open_q,
+                        "options": options,
+                        "answer_letter": parse_answer_letter(ans_raw, options),
+                        "answer_full": ans_raw,
+                        "short_answer": short_ans,
+                        "explanation": exp_tmp,
+                        "crop_info": get_col_safe(row, ["Vùng hoặc đối tượng liên quan"]),
+                        "image_caption": get_col_safe(row, ["Mô tả hình ảnh", "Mô tả ảnh", "Ngữ cảnh ảnh"]),
+                        "need_knowledge": get_col_safe(row, ["Cần tri thức bổ sung?"]),
+                        "knowledge_hint": get_col_safe(row, ["Tri thức gợi ý"]),
+                        "question_type": detect_question_type(options, ans_raw, q_text, open_q),
+                    }
+                    item["difficulty"] = classify_difficulty(item)
+                    questions.append(item)
+        except Exception as e:
+            warnings.append(f"Lỗi đọc Google Sheet ({sheet_id}): {e}")
+
+    images_meta, pdf_files, scan_warns = scan_drive_tree(service, root_folder_id)
+    warnings.extend(scan_warns)
 
     sgk_pages = []
-    pdf_files = [f for f in list_drive_files_recursive(service, sgk_folder_id) if f["name"].lower().endswith(".pdf")]
     for pf in pdf_files:
         try:
             pdf_bytes = download_drive_file_bytes(service, pf["id"], pf["mimeType"])
+            grade = detect_sgk_grade(pf["path"], pf["name"])
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            m = re.search(r"(?:^|[\s_\-/])(12|11|10|9|8|7|6)(?:[\s_\-.]|$)", pf["path"].lower())
-            grade = m.group(1) if m else "Chưa rõ"
+            last_section = "Nội dung chung"
             for idx in range(len(doc)):
-                txt = doc[idx].get_text("text").strip()
-                if len(txt) >= 40:
-                    sgk_pages.append({"book": pf["name"], "file_id": pf["id"], "grade": grade, "page": idx + 1, "text": txt})
+                text = doc[idx].get_text("text").strip()
+                if len(text) < 40:
+                    continue
+                sec = detect_sgk_section(text)
+                if sec != "Nội dung chung trên trang":
+                    last_section = sec
+                sgk_pages.append({
+                    "id": pf["id"],
+                    "book": pf["name"],
+                    "path": pf["path"],
+                    "grade": grade,
+                    "page": idx + 1,
+                    "section": last_section,
+                    "text": text,
+                })
             doc.close()
-        except Exception:
-            pass
+        except Exception as e:
+            warnings.append(f"Bỏ qua PDF {pf['name']}: {e}")
 
-    return questions, images_meta, sgk_pages
+    return questions, images_meta, sgk_pages, warnings
 
 
 @st.cache_data(ttl=3600)
-def fetch_image_bytes(file_id: str) -> bytes:
+def fetch_drive_bytes(file_id: str) -> bytes:
     service = get_drive_service()
     if not service or not file_id:
         return b""
     return download_drive_file_bytes(service, file_id)
 
 
+@st.cache_data(ttl=3600)
+def render_sgk_page_png(file_id: str, page_num: int, dpi: int = 120) -> bytes:
+    pdf_bytes = fetch_drive_bytes(file_id)
+    if not pdf_bytes:
+        return b""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    if page_num < 1 or page_num > len(doc):
+        doc.close()
+        return b""
+    pix = doc[page_num - 1].get_pixmap(dpi=dpi)
+    out = pix.tobytes("png")
+    doc.close()
+    return out
+
+
+# ==============================================================================
+# 4. KHỚP ẢNH CÂU HỎI (BÁM SÁT COLAB)
+# ==============================================================================
+def extract_stt_prefixes(q: dict):
+    prefixes = set()
+    grade = q["grade"]
+    stt = q["stt"]
+    img_ref = q.get("img_ref", "")
+
+    m_ref = re.search(r"(STT_?\d+)", img_ref, re.I)
+    if m_ref:
+        prefixes.add(m_ref.group(1).upper())
+
+    for m_crop in re.finditer(r"(STT_?\d+)_crop", q.get("crop_info", ""), re.I):
+        prefixes.add(m_crop.group(1).upper())
+
+    if stt.isdigit():
+        num = int(stt)
+        prefixes.update([f"STT{num:03d}", f"STT_{num:03d}", f"STT{grade}{num:03d}", f"STT_{grade}{num:03d}"])
+
+    return list(prefixes)
+
+
 def find_main_image_meta(q: dict, images_meta: list):
     grade = q["grade"]
-    stt = q["stt"].strip()
+    prefixes = extract_stt_prefixes(q)
+    img_ref = q.get("img_ref", "")
+
+    m_id = re.search(r"(?:/d/|id=)([a-zA-Z0-9_-]{20,})", img_ref)
+    if m_id:
+        return {"id": m_id.group(1), "name": f"{q['uid']}_main.png"}
+
     hints = {
-        "6": ["67", "_6", "khoi_6"],
-        "7": ["67", "_7", "khoi_7"],
-        "8": ["_8", "89", "khoi_8"],
-        "9": ["_9", "89", "khoi_9"],
-        "10": ["_10", "khoi_10"],
-        "11": ["_11", "khoi_11"],
-        "12": ["_12", "khoi_12"],
+        "6": ["67", "_6"], "7": ["67", "_7"],
+        "8": ["_8", "89"], "9": ["_9", "89"],
+        "10": ["_10"], "11": ["_11"], "12": ["_12"],
     }.get(grade, [f"_{grade}"])
 
-    tokens = set()
-    if stt:
-        tokens.add(f"L{grade}_{stt}")
-        tokens.add(f"STT{stt}")
-        tokens.add(f"STT_{stt}")
-        if stt.isdigit():
-            n = int(stt)
-            tokens.update([
-                f"STT{n:03d}",
-                f"STT_{n:03d}",
-                f"STT{grade}{n:03d}",
-                f"L{grade}_{n:03d}",
-            ])
-
+    matched_main = None
     candidates = []
     for f in images_meta:
-        name_u = f["name"].upper()
-        path_u = f["path"].upper()
-        is_aux = ("COPY" in name_u) or ("CROP" in name_u)
-        in_grade = any(h.upper() in path_u for h in hints)
-        matched = any(
-            name_u.startswith(t + "_")
-            or name_u.startswith(t + ".")
-            or f"_{t}_" in name_u
-            or f"_{t}." in name_u
-            for t in (x.upper() for x in tokens)
-        )
-        if matched:
-            candidates.append((is_aux, not in_grade, f["name"], f))
+        fname_up = f["name"].upper()
+        fpath_up = f["path"].upper()
+        in_grade = any(h.upper() in fpath_up for h in hints)
 
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-    return candidates[0][3]
+        if img_ref and not img_ref.startswith("http") and img_ref.lower() in f["name"].lower():
+            if in_grade or matched_main is None:
+                matched_main = f
+
+        for px in prefixes:
+            if fname_up.startswith(px + "_") or fname_up.startswith(px + "."):
+                candidates.append((in_grade, f))
+                break
+
+    candidates.sort(key=lambda x: (not x[0], x[1]["name"]))
+    for _, f in candidates:
+        low = f["name"].lower()
+        if "copy" in low or "crop" in low:
+            continue
+        if matched_main is None:
+            matched_main = f
+
+    return matched_main
 
 
-st.title("📐 Hệ thống Ôn tập Vật Lí – KHTN (Lớp 6 – Lớp 12)")
+# ==============================================================================
+# 5. TRUY HỒI TRI THỨC (SHEET + PDF SGK) & GEMINI FALLBACK
+# ==============================================================================
+class PhysicsRAGRetriever:
+    def __init__(self, items: list):
+        self.items = items
+        self.corpus = [
+            " | ".join(filter(None, [
+                f"Lớp {q['grade']}", q["topic"], q["question"], q["open_question"],
+                q["image_caption"], q["crop_info"], q["knowledge_hint"],
+                q["explanation"], q["short_answer"],
+            ])).lower()
+            for q in items
+        ]
+        self.vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=1) if self.corpus else None
+        self.tfidf_matrix = self.vectorizer.fit_transform(self.corpus) if self.corpus else None
+
+    def search(self, query_text: str, grade_filter: str = "Tất cả", top_k: int = 3, pinned_uid: str = None):
+        if not self.items or self.tfidf_matrix is None:
+            return []
+        q_clean = (query_text or "").strip().lower()
+        scores = np.zeros(len(self.items))
+        if q_clean:
+            scores = cosine_similarity(self.vectorizer.transform([q_clean]), self.tfidf_matrix).flatten()
+
+        results = []
+        if pinned_uid:
+            for idx, item in enumerate(self.items):
+                if item["uid"] == pinned_uid:
+                    results.append((item, max(float(scores[idx]), 0.99)))
+                    break
+
+        g_target = normalize_grade(grade_filter) if grade_filter != "Tất cả" else None
+        for idx in np.argsort(scores)[::-1]:
+            item = self.items[idx]
+            if pinned_uid and item["uid"] == pinned_uid:
+                continue
+            if g_target and item["grade"] != g_target:
+                continue
+            if scores[idx] <= 0.01 and len(results) >= 1:
+                continue
+            results.append((item, float(scores[idx])))
+            if len(results) >= top_k:
+                break
+        return results[:top_k]
+
+
+class SGKPageRetriever:
+    def __init__(self, pages: list):
+        self.pages = pages
+        self.corpus = [
+            f"Lớp {p['grade']} | {p['book']} | {p['section']} | {p['text']}".lower()
+            for p in pages
+        ]
+        self.vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=1) if self.corpus else None
+        self.tfidf_matrix = self.vectorizer.fit_transform(self.corpus) if self.corpus else None
+
+    def search(self, query_text: str, grade_filter: str = "Tất cả", top_k: int = 2):
+        if not self.pages or self.tfidf_matrix is None:
+            return []
+        q_clean = (query_text or "").strip().lower()
+        if not q_clean:
+            return []
+        scores = cosine_similarity(self.vectorizer.transform([q_clean]), self.tfidf_matrix).flatten()
+        g_target = normalize_grade(grade_filter) if grade_filter != "Tất cả" else None
+        results = []
+        for idx in np.argsort(scores)[::-1]:
+            p = self.pages[idx]
+            if g_target and p["grade"] != g_target and p["grade"] != "Chưa rõ":
+                continue
+            if scores[idx] <= 0.01:
+                continue
+            results.append((p, float(scores[idx])))
+            if len(results) >= top_k:
+                break
+        return results
+
+
+def call_gemini_with_fallback(client, contents, system_instruction):
+    last_err = None
+    for model_name in ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.15,
+                ),
+            )
+            text = (resp.text or "").strip()
+            if text:
+                return text, model_name
+        except Exception as e:
+            last_err = e
+            if "404" in str(e) or "NOT_FOUND" in str(e):
+                continue
+            raise
+    raise last_err
+
+
+# ==============================================================================
+# 6. GIAO DIỆN CHÍNH STREAMLIT
+# ==============================================================================
+st.title("📐 Hệ thống Ôn tập Vật Lí – KHTN Trực quan (Lớp 6 – Lớp 12) cùng Ram Ram")
+
+sheet_id = get_secret("SHEET_ID")
+root_folder_id = extract_folder_id(
+    get_secret("ROOT_FOLDER_ID") or get_secret("IMAGES_FOLDER_ID") or get_secret("SGK_FOLDER_ID")
+)
+
+QUESTIONS, ALL_IMAGES, SGK_PAGES, DRIVE_WARNINGS = load_drive_bundle(sheet_id, root_folder_id)
 
 top_l, top_r = st.columns([4, 1])
+with top_l:
+    st.caption(f"Đã tải: {len(QUESTIONS)} câu hỏi • {len(ALL_IMAGES)} ảnh • {len(SGK_PAGES)} trang SGK")
 with top_r:
     if st.button("🔄 Làm mới dữ liệu"):
         st.cache_data.clear()
         st.rerun()
 
-sheet_id = get_secret("SHEET_ID")
-images_folder_id = get_secret("IMAGES_FOLDER_ID")
-sgk_folder_id = get_secret("SGK_FOLDER_ID")
-
-QUESTIONS, ALL_IMAGES, SGK_PAGES = load_drive_bundle(sheet_id, images_folder_id, sgk_folder_id)
-
-with top_l:
-    st.caption(f"Đã tải: {len(QUESTIONS)} câu hỏi • {len(ALL_IMAGES)} ảnh • {len(SGK_PAGES)} trang SGK")
+if DRIVE_WARNINGS:
+    with st.expander(f"⚠️ Cảnh báo tải Drive ({len(DRIVE_WARNINGS)})", expanded=False):
+        for w in DRIVE_WARNINGS:
+            st.warning(w)
 
 if not QUESTIONS:
-    st.warning("Chưa đọc được câu hỏi từ Drive. Kiểm tra `SHEET_ID`, `gcp_service_account` trong Secrets và quyền Viewer của email `streamlit-reader@vatli-518213.iam.gserviceaccount.com`.")
+    st.warning("Chưa đọc được câu hỏi từ Drive. Kiểm tra `SHEET_ID`, `ROOT_FOLDER_ID`, `gcp_service_account` và quyền Viewer.")
     st.stop()
 
-if SGK_PAGES:
-    S_CORPUS = [f"Lớp {p['grade']} | {p['book']} | {p['text']}".lower() for p in SGK_PAGES]
-    S_VEC = TfidfVectorizer(ngram_range=(1, 2), min_df=1)
-    S_MAT = S_VEC.fit_transform(S_CORPUS)
-else:
-    S_VEC = S_MAT = None
+RAG_RETRIEVER = PhysicsRAGRetriever(QUESTIONS)
+SGK_RETRIEVER = SGKPageRetriever(SGK_PAGES)
 
 quiz_pool = [q for q in QUESTIONS if q["question_type"] in QUIZ_TYPES]
 c1, c2, c3, c4 = st.columns(4)
-grade_f = c1.selectbox("Khối lớp", ["Tất cả"] + [f"Lớp {g}" for g in ["6", "7", "8", "9", "10", "11", "12"]])
+grade_f = c1.selectbox("Chọn Khối lớp", ["Tất cả"] + [f"Lớp {g}" for g in ["6", "7", "8", "9", "10", "11", "12"]])
 g_num = normalize_grade(grade_f) if grade_f != "Tất cả" else None
 topics = ["Tất cả"] + sorted({q["topic"] for q in quiz_pool if (not g_num or q["grade"] == g_num)})
-topic_f = c2.selectbox("Chủ đề", topics)
+topic_f = c2.selectbox("Chủ đề / Bài học", topics)
 qtype_f = c3.selectbox("Dạng câu hỏi", ["Tất cả", "Trắc nghiệm (A/B/C/D)", "Đúng / Sai"])
 diff_f = c4.selectbox("Mức độ khó", ["Tất cả", "Dễ", "Vừa", "Khó"])
 
@@ -340,10 +592,11 @@ filtered = [
 
 st.session_state.setdefault("q_idx", 0)
 st.session_state.setdefault("chat_history", [])
+st.session_state.setdefault("last_sgk_png", b"")
 
 o1, o2, o3 = st.columns([1, 1, 2])
 random_q = o1.checkbox("🎲 Câu hỏi ngẫu nhiên")
-shuffle_opts = o2.checkbox("🔀 Đảo A/B/C/D")
+shuffle_opts = o2.checkbox("🔀 Đảo các ý A, B, C, D")
 o3.caption(f"Tổng câu phù hợp: {len(filtered)}")
 
 if not filtered:
@@ -358,21 +611,28 @@ left, right = st.columns([5, 6])
 with left:
     st.subheader("🖼️ Hình ảnh bài học")
     if img_meta:
-        img_bytes = fetch_image_bytes(img_meta["id"])
+        img_bytes = fetch_drive_bytes(img_meta["id"])
         if img_bytes:
             st.image(img_bytes, use_container_width=True)
+        else:
+            st.caption("Không tải được nội dung ảnh từ Drive.")
     else:
         st.caption("Không có ảnh khớp cho câu hỏi này.")
 
 with right:
-    st.markdown(f"**Câu {st.session_state.q_idx + 1} / {len(filtered)}** (`{q['uid']}`) • Lớp {q['grade']} • {q['difficulty']} • {q['topic']}")
+    st.markdown(
+        f"**Câu {st.session_state.q_idx + 1} / {len(filtered)}** • "
+        f"Lớp {q['grade']} • Độ khó: {q['difficulty']} • {q['question_type']}"
+    )
+    st.caption(q["topic"])
     st.write(q["question"])
     if q["knowledge_hint"]:
-        st.info(f"💡 Tri thức gợi ý: {q['knowledge_hint']}")
+        st.info(f"💡 Tri thức bổ sung (SGK): {q['knowledge_hint']}")
 
     if q["question_type"] == "Đúng / Sai":
         choices = ["Đúng", "Sai"]
-        correct_val = normalize_tf(q["answer_full"])
+        ans_low = (q.get("answer_full") or "").strip().lower()
+        correct_val = "Đúng" if ans_low in ("đúng", "dung", "true", "đ", "d", "1") else "Sai"
     else:
         letters = ["A", "B", "C", "D", "E", "F"]
         items = []
@@ -383,78 +643,115 @@ with right:
             items.append((body, old_l == q["answer_letter"]))
         cache_key = f"opts_{q['uid']}_{shuffle_opts}"
         if cache_key not in st.session_state:
-            rng = random.Random(st.session_state.q_idx if not shuffle_opts else None)
             if shuffle_opts:
-                rng.shuffle(items)
+                random.shuffle(items)
             st.session_state[cache_key] = items
         items = st.session_state[cache_key]
         choices = [f"{letters[i]}. {body}" for i, (body, _) in enumerate(items)]
         correct_val = next((choices[i] for i, (_, ok) in enumerate(items) if ok), q["answer_full"])
 
-    user_choice = st.radio("Chọn đáp án:", choices, index=None, key=f"radio_{q['uid']}_{shuffle_opts}")
+    user_choice = st.radio("Chọn phương án trả lời:", choices, index=None, key=f"radio_{q['uid']}_{shuffle_opts}")
     if user_choice:
         if user_choice == correct_val:
-            st.success(f"✅ Chính xác! {q['explanation'] or q['short_answer']}")
+            st.success(f"✅ Chính xác! {q['explanation'] or q['short_answer']}\n\n*Nguồn: {q['source']} ({q['page']})*")
         else:
-            st.error("❌ Chưa chính xác! Hãy thử lại hoặc bấm Xem đáp án.")
+            st.error("❌ Chưa chính xác! Hãy quan sát kỹ lại hình ảnh bài học để thử lại nhé.")
 
     b1, b2, b3 = st.columns(3)
     if b1.button("← Câu trước"):
-        st.session_state.q_idx = random.randrange(len(filtered)) if random_q else (st.session_state.q_idx - 1) % len(filtered)
+        if random_q and len(filtered) > 1:
+            st.session_state.q_idx = random.choice([i for i in range(len(filtered)) if i != st.session_state.q_idx])
+        else:
+            st.session_state.q_idx = (st.session_state.q_idx - 1) % len(filtered)
         st.rerun()
     if b2.button("💡 Xem đáp án"):
-        st.info(f"Đáp án: {correct_val} — {q['explanation'] or q['short_answer']}")
+        st.info(f"📘 Đáp án đúng: {correct_val}\n\nGiải thích: {q['explanation'] or 'Không có'}\n\n*Nguồn: {q['source']} ({q['page']})*")
     if b3.button("Câu tiếp theo →", type="primary"):
-        st.session_state.q_idx = random.randrange(len(filtered)) if random_q else (st.session_state.q_idx + 1) % len(filtered)
+        if random_q and len(filtered) > 1:
+            st.session_state.q_idx = random.choice([i for i in range(len(filtered)) if i != st.session_state.q_idx])
+        else:
+            st.session_state.q_idx = (st.session_state.q_idx + 1) % len(filtered)
         st.rerun()
 
-with st.expander("🤖 Hỏi AI về câu hỏi & ảnh hiện tại", expanded=False):
+with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)", expanded=False):
     for role, msg in st.session_state.chat_history:
         with st.chat_message(role):
             st.markdown(msg)
-    prompt = st.chat_input("Nhập câu hỏi về hình ảnh hoặc bài học này...")
+
+    if st.session_state.last_sgk_png:
+        with st.expander("📄 Nguồn trích dẫn (Trang SGK)", expanded=False):
+            st.image(st.session_state.last_sgk_png, use_container_width=True)
+
+    c_in, c_clr = st.columns([6, 1])
+    prompt = st.chat_input("Hỏi gì về ảnh này?")
+    if c_clr.button("🗑️ Xóa chat"):
+        st.session_state.chat_history = []
+        st.session_state.last_sgk_png = b""
+        st.rerun()
+
     if prompt:
         key = get_secret("GEMINI_API_KEY")
+        sgk_png = b""
         if not key:
-            reply = "⚠️ Chưa cấu hình `GEMINI_API_KEY` trong Secrets."
+            reply = "⚠️ **Server chưa được cấu hình Gemini API Key.**"
         else:
-            sgk_text = ""
-            if S_VEC is not None and S_MAT is not None:
-                vec = S_VEC.transform([f"{q['question']} {prompt}".lower()])
-                scores = cosine_similarity(vec, S_MAT).flatten()
-                best_idx = int(np.argmax(scores))
-                if scores[best_idx] > 0.01:
-                    sgk_text = SGK_PAGES[best_idx]["text"][:1200]
+            search_q = f"{q['question']} {q['open_question']} {q['topic']} {q['image_caption']} {prompt}"
+            top_docs = RAG_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=3, pinned_uid=q["uid"])
+            top_sgk = SGK_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=2)
+
+            best_sgk = top_sgk[0][0] if top_sgk else None
+            if best_sgk:
+                sgk_png = render_sgk_page_png(best_sgk["id"], best_sgk["page"])
+
+            sgk_source_label = format_source_label(q, best_sgk)
+
+            evidence_blocks = [
+                f"**[Sheet #{r} | Mã: `{d['uid']}` | Lớp {d['grade']} | Độ khớp: `{s:.2f}`]**\n"
+                f"- Chủ đề: {d['topic']}\n- Câu hỏi gốc: {d['question']}\n"
+                f"- Tri thức SGK: {d['knowledge_hint'] or 'Không có'}\n"
+                f"- Giải thích chuẩn: {d['short_answer']}\n- Nguồn: {d['source']} ({d['page']})"
+                for r, (d, s) in enumerate(top_docs, 1)
+            ]
+            sgk_blocks = [
+                f"**[SGK #{r} | Khối {p['grade']} | Sách: `{p['book']}` | Trang PDF: {p['page']} | Độ khớp: `{s:.2f}`]**\n"
+                f"- Mục / Bài: {p['section']}\n- Nội dung:\n{p['text'][:1200]}"
+                for r, (p, s) in enumerate(top_sgk, 1)
+            ]
+            context_str = "\n\n".join(evidence_blocks + sgk_blocks) or "Không có bằng chứng bổ sung."
+
             try:
                 client = genai.Client(api_key=key)
-                contents = [
-                    f"Đề: {q['question']}\n"
-                    f"Gợi ý: {q['knowledge_hint']}\n"
-                    f"Giải thích: {q['explanation'] or q['short_answer']}\n"
-                    f"SGK: {sgk_text or 'Không có đoạn trích khớp.'}\n"
-                    f"Hỏi: {prompt}"
-                ]
+                system_instruction = (
+                    "Bạn là Gia sư AI Vật Lí & KHTN.\n"
+                    "TUYỆT ĐỐI chỉ trả lời dựa trên hình ảnh đính kèm, dữ liệu sheet và các trang SGK được cung cấp bên dưới.\n"
+                    "Cấm bịa đặt, cấm dùng kiến thức ngoài tài liệu.\n"
+                    f"Nếu thông tin không có trong tài liệu, hãy trả lời đúng câu: '{OOS_PHRASE}'\n"
+                    "Cuối câu trả lời BẮT BUỘC ghi rõ nguồn theo đúng mẫu:\n"
+                    "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | Trang: <số trang>."
+                )
+                prompt_text = (
+                    f"### CÂU HỎI & HÌNH ẢNH HIỆN TẠI:\n"
+                    f"- Mã: `{q['uid']}` (Lớp {q['grade']} - {q['topic']})\n"
+                    f"- Đề: {q['question']}\n- Gợi ý: {q['knowledge_hint']}\n"
+                    f"- Giải thích chuẩn: {q['explanation'] or q['short_answer']}\n\n"
+                    f"### BẰNG CHỨNG TỪ SHEET & TRANG PDF SGK:\n{context_str}\n\n"
+                    f"### CÂU HỎI CỦA HỌC SINH:\n{prompt}"
+                )
+                contents = [prompt_text]
                 if img_meta:
-                    img_b = fetch_image_bytes(img_meta["id"])
+                    img_b = fetch_drive_bytes(img_meta["id"])
                     if img_b:
                         contents.append(Image.open(io.BytesIO(img_b)))
-                resp = client.models.generate_content(
-                    model="gemini-3.5-flash-lite",
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=(
-                            "Bạn là trợ giảng Vật lí/KHTN phổ thông (lớp 6-12). "
-                            "Ưu tiên dùng thông tin từ đề, gợi ý, giải thích, trích đoạn SGK và ảnh đính kèm. "
-                            "Nếu trích đoạn SGK trống nhưng câu hỏi thuộc kiến thức Vật lí/KHTN phổ thông cơ bản "
-                            "(ví dụ dụng cụ đo, định luật, khái niệm), vẫn giải thích ngắn gọn, dễ hiểu. "
-                            f"Chỉ trả lời '{OOS_PHRASE}' khi người dùng hỏi số liệu, trang sách hoặc nội dung nằm ngoài Vật lí/KHTN."
-                        ),
-                        temperature=0.2,
-                    ),
-                )
-                reply = (resp.text or "").strip()
+                if sgk_png:
+                    contents.append(Image.open(io.BytesIO(sgk_png)))
+
+                reply, _ = call_gemini_with_fallback(client, contents, system_instruction)
+                if "📖 Nguồn:" not in reply and OOS_PHRASE.lower() not in reply.lower():
+                    reply += f"\n\n📖 **Nguồn:** {sgk_source_label}"
             except Exception as e:
-                reply = f"❌ Lỗi Gemini API: {e}"
+                reply = f"❌ **Lỗi gọi Gemini API:** {e}"
+
+        st.session_state.last_sgk_png = sgk_png
         st.session_state.chat_history.append(("user", prompt))
         st.session_state.chat_history.append(("assistant", reply))
         st.rerun()
