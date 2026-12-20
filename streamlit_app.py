@@ -29,7 +29,7 @@ st.set_page_config(
 OOS_PHRASE = "Không có thông tin này trong tài liệu SGK và sheet hiện có."
 QUIZ_TYPES = ("Trắc nghiệm (A/B/C/D)", "Đúng / Sai")
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
-SGK_MIN_SCORE = 0.08
+SGK_MIN_SCORE = 0.04
 
 
 def get_secret(name: str, default: str = "") -> str:
@@ -800,8 +800,20 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                 if is_refusal_reply(reply):
                     sgk_png = b""
                     sgk_caption = ""
-                elif "📖 Nguồn:" not in reply and sgk_blocks:
-                    reply += f"\n\n📖 **Nguồn:** {sgk_source_label}"
+                else:
+                    # Fallback lấy trang SGK trực tiếp theo số trang ghi trong Sheet nếu TF-IDF bị sót
+                    if not sgk_png:
+                        m_page = re.search(r"\d+", str(q.get("page", "")))
+                        if m_page:
+                            page_num = int(m_page.group(0))
+                            g_target = normalize_grade(q.get("grade", ""))
+                            for p in SGK_PAGES:
+                                if (g_target in str(p["grade"])) and p["page"] == page_num:
+                                    sgk_png = render_sgk_page_png(p["id"], p["page"])
+                                    sgk_caption = f"{p['book']} • Trang PDF: {p['page']} (khớp theo Sheet)"
+                                    break
+                    if "📖 Nguồn:" not in reply and (sgk_blocks or sgk_png):
+                        reply += f"\n\n📖 **Nguồn:** {sgk_source_label}"
             except Exception as e:
                 reply = f"❌ **Lỗi gọi Gemini API:** {e}"
                 sgk_png = b""
