@@ -351,6 +351,31 @@ def classify_difficulty(row_dict: dict) -> str:
     return "Dễ" if score <= 1 else ("Vừa" if score == 2 else "Khó")
 
 
+def is_out_of_scope_question(text: str) -> bool:
+    s = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not s:
+        return True
+
+    personal_patterns = [
+        r"^(tôi|mình|em|anh|chị|tao|tớ)\s+là\s+(ai|gì)\b",
+        r"\b(bạn|ram ram|ai|bot)\s+(là ai|tên gì|bao nhiêu tuổi)\b",
+        r"\b(mấy giờ|hôm nay ngày|thời tiết|kể chuyện|tán gẫu|yêu tôi)\b",
+    ]
+    if any(re.search(p, s) for p in personal_patterns):
+        return True
+
+    academic_hints = (
+        "vật lí", "vật lý", "khtn", "lực", "điện", "từ", "nhiệt", "quang",
+        "cơ", "sóng", "hạt nhân", "nguyên tử", "công thức", "đơn vị", "đo",
+        "phương án", "đáp án", "câu hỏi", "hình", "sơ đồ", "đồ thị", "bài",
+        "sgk", "giải thích", "tính", "đúng", "sai", "khối lượng", "khối",
+        "chiều dài", "thể tích", "thời gian", "nhiệt độ", "thước", "cân",
+    )
+    if len(s.split()) <= 6 and not any(k in s for k in academic_hints):
+        return True
+    return False
+
+
 def is_refusal_reply(text: str) -> bool:
     low = (text or "").lower()
     return any(
@@ -823,7 +848,9 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
         key = get_secret("GEMINI_API_KEY")
         sgk_png = b""
         sgk_caption = ""
-        if not key:
+        if is_out_of_scope_question(prompt):
+            reply = OOS_PHRASE
+        elif not key:
             reply = "⚠️ **Server chưa được cấu hình Gemini API Key.**"
         else:
             opts_text = "\n".join(q.get("options") or []) or "Đúng / Sai"
@@ -870,7 +897,8 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                     "Hãy giải thích câu trắc nghiệm, từng phương án A/B/C/D hoặc Đúng/Sai dựa trên dữ liệu câu hỏi, "
                     "đáp án, giải thích trong sheet và đoạn SGK đính kèm (nếu có). "
                     "Không bịa đặt số liệu hoặc số trang sách nếu không có trong ngữ cảnh. "
-                    f"Nếu câu hỏi hoàn toàn nằm ngoài Vật lí/KHTN và không liên quan đến đề hiện tại, CHỈ trả lời đúng câu: '{OOS_PHRASE}' và KHÔNG ghi dòng nguồn. "
+                    f"Nếu câu hỏi hỏi về danh tính người dùng/AI, chuyện cá nhân, hoặc hoàn toàn nằm ngoài Vật lí/KHTN và không liên quan đến đề hiện tại, "
+                    f"CHỈ trả lời đúng câu: '{OOS_PHRASE}', tuyệt đối KHÔNG giải đề hiện tại và KHÔNG ghi dòng nguồn. "
                     "Chỉ khi thực sự trả lời dựa trên tài liệu mới ghi cuối câu (ghi rõ số trang, KHÔNG ghi 'Sheet #1'):\n"
                     "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | <Tên sách> | Trang PDF: <số trang>."
                 )
@@ -895,6 +923,7 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
 
                 reply, _ = call_gemini_with_fallback(client, contents, system_instruction)
                 if is_refusal_reply(reply):
+                    reply = OOS_PHRASE
                     sgk_png = b""
                     sgk_caption = ""
                 else:
