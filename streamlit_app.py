@@ -186,7 +186,7 @@ def has_valid_page_citation(text: str) -> bool:
 
 
 def find_sgk_page_strict(q: dict, sgk_pages: list):
-    """Dò trang SGK theo đúng khối, môn và tên bộ sách ghi trong Sheet."""
+    """Dò trang SGK theo khối và số trang, ưu tiên đúng môn và tên bộ sách ghi trong Sheet."""
     m_page = re.search(r"\d+", str(q.get("page", "")))
     if not m_page:
         return None
@@ -196,11 +196,11 @@ def find_sgk_page_strict(q: dict, sgk_pages: list):
     q_src = str(q.get("source", "")).lower()
 
     series_hints = []
-    if "cánh diều" in q_src or "canh dieu" in q_src:
+    if any(k in q_src for k in ("cánh diều", "canh dieu", "cd")):
         series_hints = ["canh", "dieu", "cánh diều", "cd"]
-    elif "kết nối" in q_src or "kntt" in q_src:
+    elif any(k in q_src for k in ("kết nối", "kntt", "ket noi")):
         series_hints = ["ket", "noi", "kntt", "kết nối"]
-    elif "chân trời" in q_src or "ctst" in q_src:
+    elif any(k in q_src for k in ("chân trời", "ctst", "chan troi")):
         series_hints = ["chan", "troi", "ctst", "chân trời"]
 
     best_match = None
@@ -214,7 +214,7 @@ def find_sgk_page_strict(q: dict, sgk_pages: list):
         p_book = f"{p.get('book', '')} {p.get('path', '')}".lower()
         p_subj = detect_subject(f"{p.get('book', '')} {p.get('section', '')}").lower()
 
-        rank = 0
+        rank = 1  # Đã khớp khối + số trang vẫn dùng được làm fallback cuối
         if p_subj == q_subj:
             rank += 2
         if series_hints and any(h in p_book for h in series_hints):
@@ -224,7 +224,7 @@ def find_sgk_page_strict(q: dict, sgk_pages: list):
             best_rank = rank
             best_match = p
 
-    return best_match if best_rank >= 2 else None
+    return best_match
 
 
 def get_col_safe(row, candidates):
@@ -855,6 +855,20 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                     sgk_png = b""
                     sgk_caption = ""
                 else:
+                    # Ưu tiên bắt đúng số Trang PDF mà Gemini vừa trích dẫn trong câu trả lời
+                    if not sgk_png:
+                        m_reply_page = re.search(r"Trang\s*PDF\s*[:#]?\s*(\d+)", reply, re.I)
+                        if m_reply_page:
+                            page_num = int(m_reply_page.group(1))
+                            g_target = normalize_grade(q.get("grade", ""))
+                            for p in SGK_PAGES:
+                                if p["page"] == page_num and (not g_target or g_target in str(p.get("grade", ""))):
+                                    best_sgk = p
+                                    sgk_png = render_sgk_page_png(p["id"], p["page"])
+                                    sgk_caption = f"{p['book']} • Trang PDF: {p['page']} (khớp theo trích dẫn)"
+                                    break
+
+                    # Fallback lấy trang SGK theo khối + số trang trong Sheet (ưu tiên môn và bộ sách)
                     if not sgk_png:
                         matched_p = find_sgk_page_strict(q, SGK_PAGES)
                         if matched_p:
