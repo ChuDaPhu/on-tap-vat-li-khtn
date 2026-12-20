@@ -227,6 +227,34 @@ def find_sgk_page_strict(q: dict, sgk_pages: list):
     return best_match
 
 
+def resolve_sgk_page_from_reply(reply: str, q: dict, sgk_pages: list):
+    """Ưu tiên tìm đúng trang SGK khớp với số Trang PDF và tên sách mà Gemini vừa trích dẫn."""
+    m_reply = re.search(r"Trang\s*PDF\s*[:#]?\s*(\d+)", reply, re.I)
+    if not m_reply:
+        return None
+    page_num = int(m_reply.group(1))
+    g_target = normalize_grade(q.get("grade", ""))
+
+    m_book = re.search(r"(SGK[^\n|]+|Cánh diều|Kết nối|Chân trời)", reply, re.I)
+    book_hint = m_book.group(1).lower().strip() if m_book else ""
+
+    candidates = [p for p in sgk_pages if p["page"] == page_num]
+    if not candidates:
+        return None
+
+    def score_p(p):
+        s = 0
+        pg = str(p.get("grade", ""))
+        if g_target and (pg == g_target or g_target in pg):
+            s += 3
+        if book_hint and book_hint in f"{p.get('book', '')} {p.get('path', '')}".lower():
+            s += 4
+        return s
+
+    candidates.sort(key=score_p, reverse=True)
+    return candidates[0]
+
+
 def get_col_safe(row, candidates):
     for c in candidates:
         if c in row and str(row[c]).strip().lower() not in ("", "nan", "none"):
@@ -762,11 +790,14 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
         with st.chat_message(role):
             st.markdown(msg)
 
-    if st.session_state.last_sgk_png:
+    if st.session_state.chat_history:
         with st.expander("📄 Nguồn trích dẫn (Trang SGK)", expanded=False):
             if st.session_state.last_sgk_caption:
                 st.caption(st.session_state.last_sgk_caption)
-            st.image(st.session_state.last_sgk_png, use_container_width=True)
+            if st.session_state.last_sgk_png:
+                st.image(st.session_state.last_sgk_png, use_container_width=True)
+            else:
+                st.caption("Chưa tải được ảnh trang SGK cho lượt này (kiểm tra PDF trong Drive hoặc số trang trích dẫn).")
 
     c_in, c_clr = st.columns([6, 1])
     prompt = st.chat_input("Hỏi gì về ảnh này?")
@@ -857,16 +888,14 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                 else:
                     # Ưu tiên bắt đúng số Trang PDF mà Gemini vừa trích dẫn trong câu trả lời
                     if not sgk_png:
-                        m_reply_page = re.search(r"Trang\s*PDF\s*[:#]?\s*(\d+)", reply, re.I)
-                        if m_reply_page:
-                            page_num = int(m_reply_page.group(1))
-                            g_target = normalize_grade(q.get("grade", ""))
-                            for p in SGK_PAGES:
-                                if p["page"] == page_num and (not g_target or g_target in str(p.get("grade", ""))):
-                                    best_sgk = p
-                                    sgk_png = render_sgk_page_png(p["id"], p["page"])
-                                    sgk_caption = f"{p['book']} • Trang PDF: {p['page']} (khớp theo trích dẫn)"
-                                    break
+                        matched_reply_p = resolve_sgk_page_from_reply(reply, q, SGK_PAGES)
+                        if matched_reply_p:
+                            best_sgk = matched_reply_p
+                            sgk_png = render_sgk_page_png(matched_reply_p["id"], matched_reply_p["page"])
+                            sgk_caption = (
+                                f"{matched_reply_p['book']} • Trang PDF: {matched_reply_p['page']} "
+                                + ("(khớp theo trích dẫn)" if sgk_png else "(không render được PNG từ PDF)")
+                            )
 
                     # Fallback lấy trang SGK theo khối + số trang trong Sheet (ưu tiên môn và bộ sách)
                     if not sgk_png:
@@ -874,7 +903,10 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                         if matched_p:
                             best_sgk = matched_p
                             sgk_png = render_sgk_page_png(matched_p["id"], matched_p["page"])
-                            sgk_caption = f"{matched_p['book']} • Trang PDF: {matched_p['page']} (khớp theo Sheet)"
+                            sgk_caption = (
+                                f"{matched_p['book']} • Trang PDF: {matched_p['page']} "
+                                + ("(khớp theo Sheet)" if sgk_png else "(không render được PNG từ PDF)")
+                            )
 
                     clean_label = format_source_label(q, best_sgk)
                     if re.search(r"📖[^\n]*", reply):
