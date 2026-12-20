@@ -257,6 +257,20 @@ def classify_difficulty(row_dict: dict) -> str:
     return "Dễ" if score <= 1 else ("Vừa" if score == 2 else "Khó")
 
 
+def is_refusal_reply(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        k in low
+        for k in (
+            OOS_PHRASE.lower(),
+            "ngoài phạm vi",
+            "không có trong tài liệu",
+            "không có thông tin này",
+            "không liên quan đến tài liệu",
+        )
+    )
+
+
 # ==============================================================================
 # 3. NẠP GOOGLE SHEET + CHỈ MỤC ẢNH + CHỈ MỤC SGK
 # ==============================================================================
@@ -720,7 +734,10 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
             opts_text = "\n".join(q.get("options") or []) or "Đúng / Sai"
             search_q = f"{q['question']} {q['open_question']} {q['topic']} {opts_text} {q['image_caption']} {prompt}"
             top_docs = RAG_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=3, pinned_uid=q["uid"])
-            top_sgk = SGK_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=2)
+
+            # Kiểm tra khớp SGK theo riêng câu hỏi người dùng để tránh kéo ảnh/nguồn khi hỏi ngoài phạm vi
+            top_sgk_prompt = SGK_RETRIEVER.search(prompt, grade_filter=f"Lớp {q['grade']}", top_k=2)
+            top_sgk = top_sgk_prompt if (top_sgk_prompt and top_sgk_prompt[0][1] >= SGK_MIN_SCORE) else SGK_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=2)
 
             best_sgk, best_sgk_score = (top_sgk[0][0], top_sgk[0][1]) if top_sgk else (None, 0.0)
             if best_sgk and best_sgk_score >= SGK_MIN_SCORE:
@@ -756,8 +773,8 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                     "Hãy giải thích câu trắc nghiệm, từng phương án A/B/C/D hoặc Đúng/Sai dựa trên dữ liệu câu hỏi, "
                     "đáp án, giải thích trong sheet và đoạn SGK đính kèm (nếu có). "
                     "Không bịa đặt số liệu hoặc số trang sách nếu không có trong ngữ cảnh. "
-                    f"Chỉ trả lời '{OOS_PHRASE}' khi câu hỏi hoàn toàn nằm ngoài Vật lí/KHTN và không liên quan đến đề hiện tại. "
-                    "Cuối câu trả lời ghi rõ nguồn theo mẫu:\n"
+                    f"Nếu câu hỏi hoàn toàn nằm ngoài Vật lí/KHTN và không liên quan đến đề hiện tại, CHỈ trả lời đúng câu: '{OOS_PHRASE}' và KHÔNG ghi dòng nguồn. "
+                    "Chỉ khi thực sự trả lời dựa trên tài liệu mới ghi cuối câu:\n"
                     "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | <Trang/Sheet>."
                 )
                 prompt_text = (
@@ -780,10 +797,15 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                     contents.append(Image.open(io.BytesIO(sgk_png)))
 
                 reply, _ = call_gemini_with_fallback(client, contents, system_instruction)
-                if "📖 Nguồn:" not in reply and OOS_PHRASE.lower() not in reply.lower():
+                if is_refusal_reply(reply):
+                    sgk_png = b""
+                    sgk_caption = ""
+                elif "📖 Nguồn:" not in reply and sgk_blocks:
                     reply += f"\n\n📖 **Nguồn:** {sgk_source_label}"
             except Exception as e:
                 reply = f"❌ **Lỗi gọi Gemini API:** {e}"
+                sgk_png = b""
+                sgk_caption = ""
 
         st.session_state.last_sgk_png = sgk_png
         st.session_state.last_sgk_caption = sgk_caption
