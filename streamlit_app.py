@@ -18,7 +18,7 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="Ôn tập Vật Lí – (Lớp 6 – Lớp 12) cùng Ram Ram",
+    page_title="Ôn tập Vật Lí (Lớp 6 – Lớp 12) cùng Ram Ram",
     page_icon="📐",
     layout="wide",
 )
@@ -685,7 +685,7 @@ def call_gemini_with_fallback(client, contents, system_instruction):
 # ==============================================================================
 # 6. GIAO DIỆN CHÍNH STREAMLIT
 # ==============================================================================
-st.title("📐 Hệ thống Ôn tập Vật Lí – KHTN Trực quan (Lớp 6 – Lớp 12) cùng Ram Ram")
+st.title("📐 Hệ thống Ôn tập Vật Lí Trực quan (Lớp 6 – Lớp 12) cùng Ram Ram")
 
 sheet_id = get_secret("SHEET_ID")
 root_folder_id = extract_folder_id(
@@ -893,14 +893,14 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
             try:
                 client = genai.Client(api_key=key)
                 system_instruction = (
-                    "Bạn là Gia sư AI Vật Lí & KHTN (lớp 6-12). "
+                    "Bạn là Gia sư AI Vật Lí (lớp 6-12). "
                     "Hãy giải thích câu trắc nghiệm, từng phương án A/B/C/D hoặc Đúng/Sai dựa trên dữ liệu câu hỏi, "
                     "đáp án, giải thích trong sheet và đoạn SGK đính kèm (nếu có). "
                     "Không bịa đặt số liệu hoặc số trang sách nếu không có trong ngữ cảnh. "
-                    f"Nếu câu hỏi hỏi về danh tính người dùng/AI, chuyện cá nhân, hoặc hoàn toàn nằm ngoài Vật lí/KHTN và không liên quan đến đề hiện tại, "
+                    f"Nếu câu hỏi hỏi về danh tính người dùng/AI, chuyện cá nhân, hoặc hoàn toàn nằm ngoài Vật lí và không liên quan đến đề hiện tại, "
                     f"CHỈ trả lời đúng câu: '{OOS_PHRASE}', tuyệt đối KHÔNG giải đề hiện tại và KHÔNG ghi dòng nguồn. "
                     "Chỉ khi thực sự trả lời dựa trên tài liệu mới ghi cuối câu (ghi rõ số trang, KHÔNG ghi 'Sheet #1'):\n"
-                    "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | <Tên sách> | Trang PDF: <số trang>."
+                    "📖 Nguồn: Khối <số khối> | Môn: Vật lí | <Tên sách> | Trang PDF: <số trang>."
                 )
                 prompt_text = (
                     f"### CÂU HỎI & PHƯƠNG ÁN HIỆN TẠI:\n"
