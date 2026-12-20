@@ -18,7 +18,7 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="Ôn tập Vật Lí – KHTN (Lớp 6 – Lớp 12) cùng Ram Ram",
+    page_title="Ôn tập Vật Lí – (Lớp 6 – Lớp 12) cùng Ram Ram",
     page_icon="📐",
     layout="wide",
 )
