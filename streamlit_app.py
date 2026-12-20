@@ -446,10 +446,8 @@ def load_drive_bundle(sheet_id: str, root_folder_id: str):
             last_section = "Nội dung chung"
             for idx in range(len(doc)):
                 text = doc[idx].get_text("text").strip()
-                if len(text) < 40:
-                    continue
-                sec = detect_sgk_section(text)
-                if sec != "Nội dung chung trên trang":
+                sec = detect_sgk_section(text) if text else "Trang scan (không có lớp văn bản)"
+                if sec not in ("Nội dung chung trên trang", "Trang scan (không có lớp văn bản)"):
                     last_section = sec
                 sgk_pages.append({
                     "id": pf["id"],
@@ -604,10 +602,10 @@ class PhysicsRAGRetriever:
 
 class SGKPageRetriever:
     def __init__(self, pages: list):
-        self.pages = pages
+        self.pages = [p for p in pages if len((p.get("text") or "").strip()) >= 40]
         self.corpus = [
             f"Lớp {p['grade']} | {p['book']} | {p['section']} | {p['text']}".lower()
-            for p in pages
+            for p in self.pages
         ]
         self.vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=1) if self.corpus else None
         self.tfidf_matrix = self.vectorizer.fit_transform(self.corpus) if self.corpus else None
