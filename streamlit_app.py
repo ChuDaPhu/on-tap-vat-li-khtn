@@ -29,7 +29,7 @@ st.set_page_config(
 OOS_PHRASE = "Không có thông tin này trong tài liệu SGK và sheet hiện có."
 QUIZ_TYPES = ("Trắc nghiệm (A/B/C/D)", "Đúng / Sai")
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
-SGK_MIN_SCORE = 0.04
+SGK_MIN_SCORE = 0.08
 
 
 def get_secret(name: str, default: str = "") -> str:
@@ -173,6 +173,58 @@ def format_source_label(q: dict, best_sgk: dict = None) -> str:
     excel_page = q.get("page") or "Chưa rõ"
     excel_subj = detect_subject(q.get("topic", ""), q.get("source", ""))
     return f"Khối {grade} | Môn: {excel_subj} | Trang: {excel_page} (Sheet)"
+
+
+def has_valid_page_citation(text: str) -> bool:
+    m = re.search(r"📖[^\n]*Nguồn[^\n]*", text, re.I)
+    if not m:
+        return False
+    line = m.group(0)
+    if re.search(r"\bSheet\s*#?\d*\b", line, re.I) and not re.search(r"Trang", line, re.I):
+        return False
+    return bool(re.search(r"(Trang(\s*PDF)?\s*[:#]?\s*\d+|tr\.\s*\d+)", line, re.I))
+
+
+def find_sgk_page_strict(q: dict, sgk_pages: list):
+    """Dò trang SGK theo đúng khối, môn và tên bộ sách ghi trong Sheet."""
+    m_page = re.search(r"\d+", str(q.get("page", "")))
+    if not m_page:
+        return None
+    page_num = int(m_page.group(0))
+    g_target = normalize_grade(q.get("grade", ""))
+    q_subj = detect_subject(q.get("topic", ""), q.get("source", "")).lower()
+    q_src = str(q.get("source", "")).lower()
+
+    series_hints = []
+    if "cánh diều" in q_src or "canh dieu" in q_src:
+        series_hints = ["canh", "dieu", "cánh diều", "cd"]
+    elif "kết nối" in q_src or "kntt" in q_src:
+        series_hints = ["ket", "noi", "kntt", "kết nối"]
+    elif "chân trời" in q_src or "ctst" in q_src:
+        series_hints = ["chan", "troi", "ctst", "chân trời"]
+
+    best_match = None
+    best_rank = -1
+    for p in sgk_pages:
+        if p["page"] != page_num:
+            continue
+        pg = str(p.get("grade", ""))
+        if g_target and not (pg == g_target or g_target in pg):
+            continue
+        p_book = f"{p.get('book', '')} {p.get('path', '')}".lower()
+        p_subj = detect_subject(f"{p.get('book', '')} {p.get('section', '')}").lower()
+
+        rank = 0
+        if p_subj == q_subj:
+            rank += 2
+        if series_hints and any(h in p_book for h in series_hints):
+            rank += 3
+
+        if rank > best_rank:
+            best_rank = rank
+            best_match = p
+
+    return best_match if best_rank >= 2 else None
 
 
 def get_col_safe(row, candidates):
@@ -737,7 +789,11 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
 
             # Kiểm tra khớp SGK theo riêng câu hỏi người dùng để tránh kéo ảnh/nguồn khi hỏi ngoài phạm vi
             top_sgk_prompt = SGK_RETRIEVER.search(prompt, grade_filter=f"Lớp {q['grade']}", top_k=2)
-            top_sgk = top_sgk_prompt if (top_sgk_prompt and top_sgk_prompt[0][1] >= SGK_MIN_SCORE) else SGK_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=2)
+            top_sgk = (
+                top_sgk_prompt
+                if (top_sgk_prompt and top_sgk_prompt[0][1] >= SGK_MIN_SCORE)
+                else SGK_RETRIEVER.search(search_q, grade_filter=f"Lớp {q['grade']}", top_k=2)
+            )
 
             best_sgk, best_sgk_score = (top_sgk[0][0], top_sgk[0][1]) if top_sgk else (None, 0.0)
             if best_sgk and best_sgk_score >= SGK_MIN_SCORE:
@@ -745,8 +801,6 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                 sgk_caption = f"{best_sgk['book']} • Trang PDF: {best_sgk['page']} • Độ khớp: {best_sgk_score:.2f}"
             else:
                 best_sgk = None
-
-            sgk_source_label = format_source_label(q, best_sgk)
 
             evidence_blocks = [
                 f"**[Sheet #{r} | Mã: `{d['uid']}` | Lớp {d['grade']} | Độ khớp: `{s:.2f}`]**\n"
@@ -774,8 +828,8 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                     "đáp án, giải thích trong sheet và đoạn SGK đính kèm (nếu có). "
                     "Không bịa đặt số liệu hoặc số trang sách nếu không có trong ngữ cảnh. "
                     f"Nếu câu hỏi hoàn toàn nằm ngoài Vật lí/KHTN và không liên quan đến đề hiện tại, CHỈ trả lời đúng câu: '{OOS_PHRASE}' và KHÔNG ghi dòng nguồn. "
-                    "Chỉ khi thực sự trả lời dựa trên tài liệu mới ghi cuối câu:\n"
-                    "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | <Trang/Sheet>."
+                    "Chỉ khi thực sự trả lời dựa trên tài liệu mới ghi cuối câu (ghi rõ số trang, KHÔNG ghi 'Sheet #1'):\n"
+                    "📖 Nguồn: Khối <số khối> | Môn: <Vật lí/KHTN> | <Tên sách> | Trang PDF: <số trang>."
                 )
                 prompt_text = (
                     f"### CÂU HỎI & PHƯƠNG ÁN HIỆN TẠI:\n"
@@ -801,19 +855,20 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                     sgk_png = b""
                     sgk_caption = ""
                 else:
-                    # Fallback lấy trang SGK trực tiếp theo số trang ghi trong Sheet nếu TF-IDF bị sót
                     if not sgk_png:
-                        m_page = re.search(r"\d+", str(q.get("page", "")))
-                        if m_page:
-                            page_num = int(m_page.group(0))
-                            g_target = normalize_grade(q.get("grade", ""))
-                            for p in SGK_PAGES:
-                                if (g_target in str(p["grade"])) and p["page"] == page_num:
-                                    sgk_png = render_sgk_page_png(p["id"], p["page"])
-                                    sgk_caption = f"{p['book']} • Trang PDF: {p['page']} (khớp theo Sheet)"
-                                    break
-                    if "📖 Nguồn:" not in reply and (sgk_blocks or sgk_png):
-                        reply += f"\n\n📖 **Nguồn:** {sgk_source_label}"
+                        matched_p = find_sgk_page_strict(q, SGK_PAGES)
+                        if matched_p:
+                            best_sgk = matched_p
+                            sgk_png = render_sgk_page_png(matched_p["id"], matched_p["page"])
+                            sgk_caption = f"{matched_p['book']} • Trang PDF: {matched_p['page']} (khớp theo Sheet)"
+
+                    clean_label = format_source_label(q, best_sgk)
+                    if re.search(r"📖[^\n]*", reply):
+                        if not has_valid_page_citation(reply):
+                            reply = re.sub(r"\n*\s*📖\s*\*?\*?Nguồn\*?\*?:[^\n]*", "", reply).strip()
+                            reply += f"\n\n📖 **Nguồn:** {clean_label}"
+                    elif sgk_png or sgk_blocks:
+                        reply += f"\n\n📖 **Nguồn:** {clean_label}"
             except Exception as e:
                 reply = f"❌ **Lỗi gọi Gemini API:** {e}"
                 sgk_png = b""
