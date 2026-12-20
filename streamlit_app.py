@@ -214,7 +214,7 @@ def find_sgk_page_strict(q: dict, sgk_pages: list):
         p_book = f"{p.get('book', '')} {p.get('path', '')}".lower()
         p_subj = detect_subject(f"{p.get('book', '')} {p.get('section', '')}").lower()
 
-        rank = 1  # Đã khớp khối + số trang vẫn dùng được làm fallback cuối
+        rank = 1
         if p_subj == q_subj:
             rank += 2
         if series_hints and any(h in p_book for h in series_hints):
@@ -228,31 +228,45 @@ def find_sgk_page_strict(q: dict, sgk_pages: list):
 
 
 def resolve_sgk_page_from_reply(reply: str, q: dict, sgk_pages: list):
-    """Ưu tiên tìm đúng trang SGK khớp với số Trang PDF và tên sách mà Gemini vừa trích dẫn."""
+    """Chỉ nhận trang SGK khớp Khối + Bộ sách + Môn với số Trang PDF Gemini trích dẫn."""
     m_reply = re.search(r"Trang\s*PDF\s*[:#]?\s*(\d+)", reply, re.I)
     if not m_reply:
         return None
     page_num = int(m_reply.group(1))
     g_target = normalize_grade(q.get("grade", ""))
+    q_subj = detect_subject(q.get("topic", ""), q.get("source", "")).lower()
 
-    m_book = re.search(r"(SGK[^\n|]+|Cánh diều|Kết nối|Chân trời)", reply, re.I)
+    m_book = re.search(r"(Cánh diều|Kết nối|Chân trời|KNTT|CTST)", reply, re.I)
     book_hint = m_book.group(1).lower().strip() if m_book else ""
 
     candidates = [p for p in sgk_pages if p["page"] == page_num]
     if not candidates:
         return None
 
-    def score_p(p):
-        s = 0
+    scored = []
+    for p in candidates:
         pg = str(p.get("grade", ""))
-        if g_target and (pg == g_target or g_target in pg):
-            s += 3
-        if book_hint and book_hint in f"{p.get('book', '')} {p.get('path', '')}".lower():
-            s += 4
-        return s
+        p_book = f"{p.get('book', '')} {p.get('path', '')}".lower()
+        p_subj = detect_subject(f"{p.get('book', '')} {p.get('section', '')}").lower()
 
-    candidates.sort(key=score_p, reverse=True)
-    return candidates[0]
+        grade_ok = bool(g_target and (pg == g_target or g_target in pg))
+        book_ok = bool(book_hint and book_hint in p_book)
+        if not grade_ok and not book_ok:
+            continue
+
+        score = 0
+        if grade_ok:
+            score += 4
+        if p_subj == q_subj:
+            score += 3
+        if book_ok:
+            score += 5
+        scored.append((score, p))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored[0][1]
 
 
 def get_col_safe(row, candidates):
@@ -886,35 +900,39 @@ with st.expander("🧚 Trò chuyện cùng Ram Ram (Hỏi AI về ảnh & SGK)",
                     sgk_png = b""
                     sgk_caption = ""
                 else:
-                    # Ưu tiên bắt đúng số Trang PDF mà Gemini vừa trích dẫn trong câu trả lời
-                    if not sgk_png:
+                    resolved_sgk = best_sgk if (best_sgk and sgk_png) else None
+
+                    # Ưu tiên bắt đúng Trang PDF khớp Khối + Bộ sách + Môn mà Gemini trích dẫn
+                    if not resolved_sgk:
                         matched_reply_p = resolve_sgk_page_from_reply(reply, q, SGK_PAGES)
                         if matched_reply_p:
-                            best_sgk = matched_reply_p
-                            sgk_png = render_sgk_page_png(matched_reply_p["id"], matched_reply_p["page"])
+                            png_try = render_sgk_page_png(matched_reply_p["id"], matched_reply_p["page"])
+                            resolved_sgk = matched_reply_p
+                            sgk_png = png_try
                             sgk_caption = (
                                 f"{matched_reply_p['book']} • Trang PDF: {matched_reply_p['page']} "
-                                + ("(khớp theo trích dẫn)" if sgk_png else "(không render được PNG từ PDF)")
+                                + ("(khớp theo trích dẫn)" if png_try else "(không render được PNG từ PDF)")
                             )
 
                     # Fallback lấy trang SGK theo khối + số trang trong Sheet (ưu tiên môn và bộ sách)
-                    if not sgk_png:
+                    if not resolved_sgk:
                         matched_p = find_sgk_page_strict(q, SGK_PAGES)
                         if matched_p:
-                            best_sgk = matched_p
-                            sgk_png = render_sgk_page_png(matched_p["id"], matched_p["page"])
+                            png_try = render_sgk_page_png(matched_p["id"], matched_p["page"])
+                            resolved_sgk = matched_p
+                            sgk_png = png_try
                             sgk_caption = (
                                 f"{matched_p['book']} • Trang PDF: {matched_p['page']} "
-                                + ("(khớp theo Sheet)" if sgk_png else "(không render được PNG từ PDF)")
+                                + ("(khớp theo Sheet)" if png_try else "(không render được PNG từ PDF)")
                             )
 
-                    clean_label = format_source_label(q, best_sgk)
-                    if re.search(r"📖[^\n]*", reply):
-                        if not has_valid_page_citation(reply):
-                            reply = re.sub(r"\n*\s*📖\s*\*?\*?Nguồn\*?\*?:[^\n]*", "", reply).strip()
-                            reply += f"\n\n📖 **Nguồn:** {clean_label}"
-                    elif sgk_png or sgk_blocks:
-                        reply += f"\n\n📖 **Nguồn:** {clean_label}"
+                    # Đồng bộ dòng Nguồn theo đúng trang resolved_sgk đã khóa (tránh chữ và ảnh lệch nhau)
+                    clean_label = format_source_label(q, resolved_sgk)
+                    reply_body = re.sub(r"\n*\s*📖\s*\*?\*?Nguồn\*?\*?:[^\n]*", "", reply).strip()
+                    if resolved_sgk or sgk_blocks or has_valid_page_citation(reply):
+                        reply = f"{reply_body}\n\n📖 **Nguồn:** {clean_label}"
+                    else:
+                        reply = reply_body
             except Exception as e:
                 reply = f"❌ **Lỗi gọi Gemini API:** {e}"
                 sgk_png = b""
